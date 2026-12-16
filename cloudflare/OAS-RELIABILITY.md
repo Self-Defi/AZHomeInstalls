@@ -225,3 +225,13 @@ Runtime references:
 - [Cloudflare compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
 - [Public-only global fetch contract in workerd](https://github.com/cloudflare/workerd/blob/main/src/workerd/io/compatibility-date.capnp)
 - [Workers request options and resolveOverride scope](https://developers.cloudflare.com/workers/runtime-apis/request/)
+
+
+## Gmail timeout holds and permissioned rollout
+
+- This draft is not deployed. Start with scheduled dispatch paused. Confirm the selected Worker, D1 database, Gmail identity, five-introduction cap, five-minute cron, and existing public-only network boundary before any approved rollout.
+- Apply the additive `0010_outbound_gmail_permissions.sql` migration while paused, then test the matching Worker with synthetic data. The new table starts empty. Never backfill it from public evidence, queue approval, a validated business address, or a previous send.
+- The dashboard's inventory-ready number describes prospect and queue readiness, **not deliverable recipients**. A delivery candidate also needs a current, unrevoked grant for its exact prospect ID and normalized address. Do not treat the inventory target as a volume quota.
+- Record a grant only through an authorized operator's private database workflow after reviewing affirmative recipient permission for this campaign. Record the prospect ID, exact normalized address, a non-sensitive reference to the private evidence, and the actual start and expiry in UTC. Verify that the evidence covers the campaign, recipient, and duration. If the recipient withdraws permission, record the UTC revocation immediately and retain opt-out suppression. Never overwrite a revocation to revive an old grant. No public or campaign-side endpoint can grant permission.
+- Verify both the permitted and denied cases, suppression, duplicate protection, and pause behavior in isolation before requesting production cutover approval. A single send timeout leaves its message and reservation held. Repeated timeouts without a confirmed campaign send, or a systemic dispatch error, pause the campaign. Do not clear a held claim, release its reservation, or retry merely because Gmail Sent has no match. For review, look up the exact RFC Message-ID and compare provider, address, and time; a positive match is evidence of acceptance, while no match leaves the result uncertain. Keep the two historical uncertain sends held.
+- Roll back only with dispatch paused. Older Workers do not enforce the permission grant; do not re-enable scheduled sending after rolling back to an older Worker. Preserve D1 permissions, suppression, claims, and reservations.

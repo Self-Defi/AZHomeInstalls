@@ -30,8 +30,13 @@ async function session(env) {
  if(![SEND,READ,SETTINGS].every(s=>scopes.has(s))) throw Error('Outbound token must grant gmail.send, gmail.readonly and gmail.settings.basic');
  return data.access_token;
 }
+class AmbiguousSendTimeout extends Error {}
 async function request(token,path,options={}) {
- const r=await fetch(API+path,{...options,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json',...(options.headers||{})},signal:AbortSignal.timeout(15000)});
+ let r;
+ try {r=await fetch(API+path,{...options,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json',...(options.headers||{})},signal:AbortSignal.timeout(15000)});}catch(error){
+  if(path==='/messages/send' && error?.name==='TimeoutError')throw new AmbiguousSendTimeout();
+  throw error;
+ }
  const data=await r.json();
  if(!r.ok) throw Error('Gmail API HTTP '+r.status);
  return data;
@@ -171,8 +176,8 @@ export async function runGmail(env,renderTemplate,suppress,prepareDaily) {
   // Initial prospect quota and follow-up quota are tracked independently.
   const newLimit=dailyNewLimit(env,settings);
   const followupLimit=Math.max(1,Math.min(20,Number(env.OUTBOUND_FOLLOWUP_DAILY_CAP||5)));
-  const followupsToday=await db.prepare("SELECT COUNT(*) AS n FROM outbound_messages_v2 WHERE step>0 AND ((sent_at IS NOT NULL AND date(sent_at,'-7 hours')=?) OR status='claimed')").bind(phoenixDate()).first();
-  const row=await db.prepare("SELECT m.*,p.id AS prospect_id,p.organization,p.contact_name,p.segment,p.personalization_hook,p.fit_reason,p.email_normalized,p.approved_at,p.last_reply_at,p.solicitation_status FROM outbound_messages_v2 m JOIN outbound_enrollments_v2 e ON e.id=m.enrollment_id JOIN outbound_prospects_v2 p ON p.id=e.prospect_id LEFT JOIN email_suppressions s ON s.email_normalized=p.email_normalized WHERE m.status='queued' AND e.status IN ('queued','active') AND p.approved_at IS NOT NULL AND p.last_reply_at IS NULL AND p.stage NOT IN ('do_not_contact','converted','qualified','replied') AND p.solicitation_status='clear' AND s.email_normalized IS NULL AND ((m.step=0 AND NOT EXISTS(SELECT 1 FROM outbound_introduction_reservations held WHERE held.message_id=m.id) AND p.research_only=0 AND p.validation_status='verified' AND p.validation_expires_at>? AND (SELECT COUNT(*) FROM outbound_messages_v2 WHERE step=0 AND sent_at IS NOT NULL AND date(sent_at,'-7 hours')=?)<?) OR (m.step>0 AND EXISTS(SELECT 1 FROM outbound_messages_v2 initial WHERE initial.enrollment_id=m.enrollment_id AND initial.step=0 AND initial.sent_at IS NOT NULL) AND (m.step=1 OR EXISTS(SELECT 1 FROM outbound_messages_v2 prior WHERE prior.enrollment_id=m.enrollment_id AND prior.step=1 AND prior.status='sent')) AND m.due_at IS NOT NULL AND m.due_at<=? AND ?<?)) ORDER BY CASE WHEN m.step>0 THEN 0 ELSE 1 END,m.due_at,m.id LIMIT 1").bind(at(),phoenixDate(),newLimit,at(),Number(followupsToday?.n||0),followupLimit).first();
+  const followupsToday=await db.prepare("SELECT COUNT(*) AS n FROM outbound_messages_v2 WHERE step>0 AND ((sent_at IS NOT NULL AND date(sent_at,'-7 hours')=?) OR (status='claimed' AND (claimed_until IS NULL OR date(claimed_until,'-10 minutes','-7 hours')=?)))").bind(phoenixDate(),phoenixDate()).first();
+  const row=await db.prepare("SELECT m.*,p.id AS prospect_id,p.organization,p.contact_name,p.segment,p.personalization_hook,p.fit_reason,p.email_normalized,p.approved_at,p.last_reply_at,p.solicitation_status FROM outbound_messages_v2 m JOIN outbound_enrollments_v2 e ON e.id=m.enrollment_id JOIN outbound_prospects_v2 p ON p.id=e.prospect_id LEFT JOIN email_suppressions s ON s.email_normalized=p.email_normalized WHERE m.status='queued' AND e.status IN ('queued','active') AND p.approved_at IS NOT NULL AND EXISTS(SELECT 1 FROM outbound_gmail_permissions gp WHERE gp.prospect_id=p.id AND gp.email_normalized=p.email_normalized AND gp.revoked_at IS NULL AND julianday(gp.granted_at)<=julianday('now') AND julianday(gp.expires_at)>julianday('now')) AND p.last_reply_at IS NULL AND p.stage NOT IN ('do_not_contact','converted','qualified','replied') AND p.solicitation_status='clear' AND s.email_normalized IS NULL AND ((m.step=0 AND NOT EXISTS(SELECT 1 FROM outbound_introduction_reservations held WHERE held.message_id=m.id) AND p.research_only=0 AND p.validation_status='verified' AND p.validation_expires_at>? AND (SELECT COUNT(*) FROM outbound_messages_v2 WHERE step=0 AND sent_at IS NOT NULL AND date(sent_at,'-7 hours')=?)<?) OR (m.step>0 AND EXISTS(SELECT 1 FROM outbound_messages_v2 initial WHERE initial.enrollment_id=m.enrollment_id AND initial.step=0 AND initial.sent_at IS NOT NULL) AND (m.step=1 OR EXISTS(SELECT 1 FROM outbound_messages_v2 prior WHERE prior.enrollment_id=m.enrollment_id AND prior.step=1 AND prior.status='sent')) AND m.due_at IS NOT NULL AND m.due_at<=? AND ?<?)) ORDER BY CASE WHEN m.step>0 THEN 0 ELSE 1 END,m.due_at,m.id LIMIT 1").bind(at(),phoenixDate(),newLimit,at(),Number(followupsToday?.n||0),followupLimit).first();
   if(!row)return {ok:true,reason:'no_approved_due_messages'};
   // The historical setup-test allowance must never raise the introduction ceiling.
   const day=phoenixDate(),cap=newLimit;
@@ -198,7 +203,7 @@ export async function runGmail(env,renderTemplate,suppress,prepareDaily) {
    WHERE id=? AND status='queued'
    AND EXISTS(SELECT 1 FROM outbound_settings WHERE id=1 AND paused=0 AND gmail_lease=? AND gmail_lease_until>?)
    AND EXISTS(SELECT 1 FROM outbound_enrollments_v2 e JOIN outbound_prospects_v2 p ON p.id=e.prospect_id
-    WHERE e.id=outbound_messages_v2.enrollment_id AND e.status IN ('queued','active') AND p.approved_at IS NOT NULL
+    WHERE e.id=outbound_messages_v2.enrollment_id AND e.status IN ('queued','active') AND p.approved_at IS NOT NULL AND EXISTS(SELECT 1 FROM outbound_gmail_permissions gp WHERE gp.prospect_id=p.id AND gp.email_normalized=p.email_normalized AND gp.revoked_at IS NULL AND julianday(gp.granted_at)<=julianday('now') AND julianday(gp.expires_at)>julianday('now'))
     AND p.last_reply_at IS NULL AND p.stage NOT IN ('do_not_contact','converted','qualified','replied')
     AND p.solicitation_status='clear' AND NOT EXISTS(SELECT 1 FROM email_suppressions WHERE email_normalized=p.email_normalized)
     AND (outbound_messages_v2.step>0 OR (p.research_only=0 AND p.validation_status='verified' AND p.validation_expires_at>?)))`)
@@ -215,7 +220,7 @@ export async function runGmail(env,renderTemplate,suppress,prepareDaily) {
   }
   const permitted=await db.prepare(`SELECT 1 FROM outbound_messages_v2 m
    JOIN outbound_enrollments_v2 e ON e.id=m.enrollment_id JOIN outbound_prospects_v2 p ON p.id=e.prospect_id
-   WHERE m.id=? AND m.status='claimed' AND e.status IN ('queued','active') AND p.last_reply_at IS NULL AND p.approved_at IS NOT NULL
+   WHERE m.id=? AND m.status='claimed' AND e.status IN ('queued','active') AND p.last_reply_at IS NULL AND p.approved_at IS NOT NULL AND EXISTS(SELECT 1 FROM outbound_gmail_permissions gp WHERE gp.prospect_id=p.id AND gp.email_normalized=p.email_normalized AND gp.revoked_at IS NULL AND julianday(gp.granted_at)<=julianday('now') AND julianday(gp.expires_at)>julianday('now'))
    AND p.solicitation_status='clear' AND (m.step>0 OR (p.research_only=0 AND p.validation_status='verified' AND p.validation_expires_at>?))
    AND p.stage NOT IN ('do_not_contact','converted','qualified','replied')
    AND NOT EXISTS(SELECT 1 FROM email_suppressions WHERE email_normalized=p.email_normalized)
@@ -245,8 +250,25 @@ export async function runGmail(env,renderTemplate,suppress,prepareDaily) {
    ]);
    return {ok:true,sent:1,message_id:row.id};
   }catch(e){
-   await db.prepare('UPDATE outbound_messages_v2 SET last_error=? WHERE id=?').bind('Send outcome uncertain; reconcile Gmail Sent before any retry',row.id).run();
-   await db.prepare('UPDATE outbound_settings SET paused=1 WHERE id=1').run();
+   const diagnostic='Send outcome uncertain; reconcile Gmail Sent before any retry';
+   if(e instanceof AmbiguousSendTimeout){
+    // Preserve the claim and reservation. Stop globally on repeated timeouts
+    // without a confirmed campaign send between them.
+    const prior=await db.prepare(`SELECT 1 FROM outbound_events_v2 WHERE event_type='gmail_timeout_held'
+     AND id>COALESCE((SELECT MAX(id) FROM outbound_events_v2 WHERE event_type='sent'),0) LIMIT 1`).first();
+    await db.batch([
+     db.prepare("UPDATE outbound_messages_v2 SET last_error=? WHERE id=? AND status='claimed'").bind(diagnostic,row.id),
+     db.prepare('INSERT INTO outbound_events_v2(prospect_id,message_id,event_type,detail,created_at) VALUES(?,?,?,?,?)')
+      .bind(row.prospect_id,row.id,'gmail_timeout_held','{}',at()),
+     ...(prior?[db.prepare('UPDATE outbound_settings SET paused=1 WHERE id=1')]:[])
+    ]);
+    if(!prior)return {ok:false,reason:'gmail_timeout_held'};
+    throw Error('Repeated Gmail send timeout; outreach paused for reconciliation');
+   }
+   await db.batch([
+    db.prepare("UPDATE outbound_messages_v2 SET last_error=? WHERE id=? AND status='claimed'").bind(diagnostic,row.id),
+    db.prepare('UPDATE outbound_settings SET paused=1 WHERE id=1')
+   ]);
    throw Error('Gmail send outcome uncertain; outreach paused for reconciliation');
   }
  } finally {await db.prepare('UPDATE outbound_settings SET gmail_lease=NULL,gmail_lease_until=NULL WHERE id=1 AND gmail_lease=?').bind(lease).run();}

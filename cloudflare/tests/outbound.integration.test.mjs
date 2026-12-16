@@ -11,7 +11,11 @@ function fixture(){
  const db=new DatabaseSync(':memory:');
  db.exec(readFileSync(new URL('../migrations/0001_leads.sql',import.meta.url),'utf8'));
  db.exec(readFileSync(new URL('../migrations/0002_outbound.sql',import.meta.url),'utf8'));
- for(const name of ['0003_outbound_wave_v2.sql','0004_outbound_wave_plan.sql','0005_outbound_provider_state.sql','0006_outbound_gmail.sql','0007_outbound_reliability.sql']) db.exec(readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8'));
+ for(const name of ['0003_outbound_wave_v2.sql','0004_outbound_wave_plan.sql','0005_outbound_provider_state.sql','0006_outbound_gmail.sql','0007_outbound_reliability.sql','0010_outbound_gmail_permissions.sql']) db.exec(readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8'));
+ // Synthetic recipients only; production has deliberately no such trigger.
+ db.exec(`CREATE TEMP TRIGGER test_permission AFTER INSERT ON outbound_prospects_v2 BEGIN
+  INSERT INTO outbound_gmail_permissions VALUES(NEW.id,NEW.email_normalized,'test-fixture','2000-01-01','2099-01-01',NULL);
+ END;`);
  const wrap=(sql,values=[])=>({
   bind(...v){return wrap(sql,v)},
   async first(){return db.prepare(sql).get(...values)||null},
@@ -436,6 +440,8 @@ test('inventory fills to 25, replenishes after sends and concurrent pipeline inv
   globalThis.fetch=async(url,options)=>String(url).startsWith('https://example.com/')?evidence(emails):fake.fetch(url,options);
   const runs=await Promise.all([prepareDailyProspects(env),prepareDailyProspects(env),prepareDailyProspects(env)]);
   assert.equal(runs.filter(r=>r.reason==='busy').length,2);
+  assert.equal((await call('operations')).data.inventory.ready,12);
+  for(let i=0;i<3;i++) await prepareDailyProspects(env);
   assert.equal((await call('operations')).data.inventory.ready,25);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM outbound_messages_v2').get().n,75);
   await prepareDailyProspects(env);
@@ -635,4 +641,41 @@ test('additive reliability migration preserves historical messages and suppressi
   assert.equal(db.prepare('SELECT phoenix_date FROM outbound_introduction_reservations').get().phoenix_date,'2026-10-08');
   assert.equal(db.prepare("SELECT status FROM outbound_messages_v2 WHERE step=1").get().status,'claimed');
  } finally {db.close();}
+});
+
+test('permission is separate from public verification; an isolated timeout holds only one message',async(t)=>{
+ const {db,call,env}=fixture(); gmailEnv(env); const saved=globalThis.fetch;
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-11-05T17:00:00Z')});
+ try {
+  const ids=[];
+  for(let i=0;i<4;i++){
+   const id=(await call('prospects','POST',{...prospect,email:'hold'+i+'@example.com'})).data.id;
+   ids.push(id);markVerified(db,id);
+   assert.equal((await call('prospects/'+id+'/approve','POST',{reviewed_by:'Jay'})).status,200);
+  }
+  db.prepare('DELETE FROM outbound_gmail_permissions WHERE prospect_id=?').run(ids[0]);
+  db.exec('UPDATE outbound_settings SET paused=0');
+  const fake=gmailMock(); let timeout=true, attempts=0;
+  globalThis.fetch=async(url,options)=>{
+   if(String(url).endsWith('/messages/send')){
+    attempts++; if(timeout) throw new DOMException('test timeout','TimeoutError');
+   }
+   return fake.fetch(url,options);
+  };
+  assert.equal((await runGmail(env,renderTemplate,suppress)).reason,'gmail_timeout_held');
+  assert.equal(db.prepare('SELECT paused FROM outbound_settings').get().paused,0);
+  const held=db.prepare("SELECT id FROM outbound_messages_v2 WHERE status='claimed'").get().id;
+  timeout=false;
+  const accepted=await runGmail(env,renderTemplate,suppress);
+  assert.equal(accepted.sent,1);assert.notEqual(accepted.message_id,held);
+  assert.equal(attempts,2);
+  assert.equal(db.prepare('SELECT status FROM outbound_messages_v2 WHERE id=?').get(held).status,'claimed');
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM outbound_introduction_reservations WHERE message_id=?').get(held).n,1);
+  timeout=true;
+  assert.equal((await runGmail(env,renderTemplate,suppress)).reason,'gmail_timeout_held');
+  db.prepare("INSERT INTO outbound_gmail_permissions VALUES(?,?,'test-fixture','2000-01-01','2099-01-01',NULL)").run(ids[0],'hold0@example.com');
+  await assert.rejects(runGmail(env,renderTemplate,suppress),/Repeated Gmail send timeout/);
+  assert.equal(db.prepare('SELECT paused FROM outbound_settings').get().paused,1);
+  assert.equal(attempts,4);
+ } finally {globalThis.fetch=saved;db.close();}
 });
